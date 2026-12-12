@@ -1,0 +1,559 @@
+import cv2
+import time
+import threading
+import winsound
+import pyttsx3
+from ultralytics import YOLO
+
+# ==========================================
+# CONFIGURATION
+# ==========================================
+
+MODEL_PATH = (
+    r"D:\major project\human wild life conflict detection"
+    r"\best_hard_negs.pt"
+)
+
+CONFIDENCE_THRESHOLD = 0.60
+ALARM_COOLDOWN = 3.0
+CAMERA_INDEX = 0
+IMAGE_SIZE = 640
+
+# YOLOv3 files for human detection
+YOLO_WEIGHTS = "yolo.weights"
+YOLO_CFG = "yolo.cfg"
+NAMES_PATH = "coco.names"
+
+HUMAN_CONFIDENCE_THRESHOLD = 0.50
+HUMAN_NMS_THRESHOLD = 0.40
+
+# Warn when a human is detected within 30 minutes
+# after a high-confidence animal detection.
+HUMAN_WARNING_WINDOW = 30 * 60
+HUMAN_VOICE_COOLDOWN = 30
+
+# Wildlife classes
+CLASS_NAMES = {
+    0: "Elephant",
+    1: "Jaguar",
+    2: "Leopard",
+    3: "Lion",
+    4: "Tiger",
+}
+
+# Wildlife display colors (BGR)
+CLASS_COLORS = {
+    "Elephant": (80, 200, 255),
+    "Jaguar":   (255, 180, 70),
+    "Leopard":  (90, 220, 120),
+    "Lion":     (80, 150, 255),
+    "Tiger":    (210, 100, 255),
+}
+
+# Blue in OpenCV BGR format
+HUMAN_COLOR = (255, 0, 0)
+
+
+# ==========================================
+# ALARM STATE
+# ==========================================
+
+last_alarm_time = 0
+alarm_lock = threading.Lock()
+alarm_active = False
+
+last_animal_detection_time = None
+last_human_voice_time = 0
+
+voice_lock = threading.Lock()
+voice_active = False
+
+
+def play_alarm():
+    """Play three short alarm tones without blocking video."""
+    global alarm_active
+
+    with alarm_lock:
+        if alarm_active:
+            return
+        alarm_active = True
+
+    def sound():
+        global alarm_active
+
+        try:
+            for _ in range(3):
+                winsound.Beep(1200, 250)
+                time.sleep(0.12)
+        except RuntimeError:
+            pass
+        finally:
+            with alarm_lock:
+                alarm_active = False
+
+    threading.Thread(target=sound, daemon=True).start()
+
+
+def speak_warning(message):
+    """Speak a warning on a background thread."""
+    global voice_active
+
+    with voice_lock:
+        if voice_active:
+            return
+        voice_active = True
+
+    def speak():
+        global voice_active
+
+        try:
+            engine = pyttsx3.init()
+            engine.say(message)
+            engine.runAndWait()
+            engine.stop()
+        except Exception as error:
+            print(f"Voice warning error: {error}")
+        finally:
+            with voice_lock:
+                voice_active = False
+
+    threading.Thread(target=speak, daemon=True).start()
+
+
+# ==========================================
+# DRAWING HELPERS
+# ==========================================
+
+def draw_label(frame, text, x1, y1, color):
+    """Draw a solid label without a confidence percentage."""
+    font = cv2.FONT_HERSHEY_DUPLEX
+    scale = 0.65
+    thickness = 1
+
+    (text_w, text_h), _ = cv2.getTextSize(
+        text, font, scale, thickness
+    )
+
+    y1 = max(y1, text_h + 12)
+
+    cv2.rectangle(
+        frame,
+        (x1, y1 - text_h - 12),
+        (x1 + text_w + 16, y1),
+        color,
+        -1
+    )
+
+    cv2.putText(
+        frame,
+        text,
+        (x1 + 8, y1 - 6),
+        font,
+        scale,
+        (20, 20, 20),
+        thickness,
+        cv2.LINE_AA
+    )
+
+
+def draw_box(frame, x1, y1, x2, y2, color):
+    """Draw a bounding box with corner accents."""
+    thickness = 2
+
+    corner = min(
+        22,
+        max(8, (x2 - x1) // 5),
+        max(8, (y2 - y1) // 5)
+    )
+
+    cv2.rectangle(
+        frame,
+        (x1, y1),
+        (x2, y2),
+        color,
+        thickness
+    )
+
+    for x, y, dx, dy in [
+        (x1, y1, 1, 1),
+        (x2, y1, -1, 1),
+        (x1, y2, 1, -1),
+        (x2, y2, -1, -1),
+    ]:
+        cv2.line(
+            frame,
+            (x, y),
+            (x + dx * corner, y),
+            color,
+            4
+        )
+        cv2.line(
+            frame,
+            (x, y),
+            (x, y + dy * corner),
+            color,
+            4
+        )
+
+
+# ==========================================
+# LOAD WILDLIFE MODEL
+# ==========================================
+
+print("Loading wildlife detection model...")
+
+animal_model = YOLO(MODEL_PATH)
+
+
+# ==========================================
+# LOAD HUMAN DETECTION MODEL
+# ==========================================
+
+print("Loading YOLOv3 human detection model...")
+
+with open(NAMES_PATH, "r", encoding="utf-8") as file:
+    COCO_CLASSES = [line.strip() for line in file]
+
+human_net = cv2.dnn.readNet(
+    YOLO_WEIGHTS,
+    YOLO_CFG
+)
+
+human_layer_names = human_net.getLayerNames()
+
+human_output_layers = [
+    human_layer_names[int(i) - 1]
+    for i in human_net.getUnconnectedOutLayers().flatten()
+]
+
+# Find the person class by name in coco.names.
+PERSON_CLASS_IDS = {
+    index
+    for index, name in enumerate(COCO_CLASSES)
+    if name.strip().lower() in {"person", "human"}
+}
+
+if not PERSON_CLASS_IDS:
+    raise ValueError(
+        f"No person class found in {NAMES_PATH}. "
+        "Check that coco.names matches the YOLOv3 model."
+    )
+
+
+# ==========================================
+# HUMAN DETECTION FUNCTION
+# ==========================================
+
+def detect_humans(frame):
+    """
+    Human detection using YOLOv3 and OpenCV DNN.
+    Uses a 416x416 input, confidence threshold 0.50,
+    and NMS threshold 0.40.
+    Returns True if at least one person is detected.
+    """
+
+    frame_height, frame_width = frame.shape[:2]
+
+    blob = cv2.dnn.blobFromImage(
+        frame,
+        1 / 255.0,
+        (416, 416),
+        swapRB=True,
+        crop=False
+    )
+
+    human_net.setInput(blob)
+    outputs = human_net.forward(human_output_layers)
+
+    boxes = []
+    confidences = []
+    class_ids = []
+
+    # Collect candidate detections.
+    for output in outputs:
+        for detection in output:
+            scores = detection[5:]
+            class_id = int(scores.argmax())
+            confidence = float(scores[class_id])
+
+            if confidence > HUMAN_CONFIDENCE_THRESHOLD:
+                center_x = int(detection[0] * frame_width)
+                center_y = int(detection[1] * frame_height)
+                box_width = int(detection[2] * frame_width)
+                box_height = int(detection[3] * frame_height)
+
+                x = int(center_x - box_width / 2)
+                y = int(center_y - box_height / 2)
+
+                boxes.append([
+                    x, y, box_width, box_height
+                ])
+                confidences.append(confidence)
+                class_ids.append(class_id)
+
+    # Remove overlapping duplicate detections.
+    indexes = cv2.dnn.NMSBoxes(
+        boxes,
+        confidences,
+        HUMAN_CONFIDENCE_THRESHOLD,
+        HUMAN_NMS_THRESHOLD
+    )
+
+    human_detected = False
+
+    if len(indexes) > 0:
+        for index in indexes.flatten():
+            # Only draw the person class.
+            if class_ids[index] not in PERSON_CLASS_IDS:
+                continue
+
+            x, y, box_width, box_height = boxes[index]
+
+            # Keep box coordinates inside the frame.
+            x1 = max(0, x)
+            y1 = max(0, y)
+            x2 = min(frame_width - 1, x + box_width)
+            y2 = min(frame_height - 1, y + box_height)
+
+            cv2.rectangle(
+                frame,
+                (x1, y1),
+                (x2, y2),
+                HUMAN_COLOR,
+                2
+            )
+
+            draw_label(
+                frame,
+                "Human",
+                x1,
+                y1,
+                HUMAN_COLOR
+            )
+
+            human_detected = True
+
+    return human_detected
+
+
+# ==========================================
+# LOAD CAMERA
+# ==========================================
+
+camera = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
+if not camera.isOpened():
+    raise RuntimeError(
+        "Camera could not be opened. Check CAMERA_INDEX."
+    )
+
+camera.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
+
+print("Wildlife and human detection started.")
+print("Press Q or ESC to exit.")
+
+
+# ==========================================
+# MAIN DETECTION LOOP
+# ==========================================
+
+try:
+    while True:
+        success, frame = camera.read()
+
+        if not success:
+            print("Could not read camera frame.")
+            break
+
+        # ======================================
+        # WILDLIFE DETECTION
+        # ======================================
+
+        results = animal_model.predict(
+            source=frame,
+            imgsz=IMAGE_SIZE,
+            conf=0.05,
+            verbose=False
+        )
+
+        high_confidence_animal = False
+        detected_names = set()
+
+        for result in results:
+            if result.boxes is None:
+                continue
+
+            for detection in result.boxes:
+                confidence = float(detection.conf[0])
+                class_id = int(detection.cls[0])
+
+                # Ignore unknown classes.
+                if class_id not in CLASS_NAMES:
+                    continue
+
+                animal_name = CLASS_NAMES[class_id]
+                detected_names.add(animal_name)
+
+                # Display only high-confidence animal detections.
+                if confidence < CONFIDENCE_THRESHOLD:
+                    continue
+
+                high_confidence_animal = True
+
+                color = CLASS_COLORS.get(
+                    animal_name,
+                    (0, 220, 120)
+                )
+
+                x1, y1, x2, y2 = map(
+                    int,
+                    detection.xyxy[0].tolist()
+                )
+
+                draw_box(
+                    frame, x1, y1, x2, y2, color
+                )
+
+                draw_label(
+                    frame, animal_name, x1, y1, color
+                )
+
+        current_time = time.time()
+
+        # Remember the most recent high-confidence animal detection.
+        if high_confidence_animal:
+            last_animal_detection_time = current_time
+
+        # ======================================
+        # HUMAN DETECTION
+        # ======================================
+
+        human_detected = detect_humans(frame)
+
+        # Warn if a human is detected within 30 minutes
+        # after an animal detection.
+        if (
+            human_detected
+            and last_animal_detection_time is not None
+        ):
+            elapsed = (
+                current_time - last_animal_detection_time
+            )
+
+            if (
+                elapsed <= HUMAN_WARNING_WINDOW
+                and current_time - last_human_voice_time
+                >= HUMAN_VOICE_COOLDOWN
+            ):
+                speak_warning(
+                    "Warning! Wild animal detected recently. "
+                    "Please stay cautious."
+                )
+
+                last_human_voice_time = current_time
+
+        # ======================================
+        # WILDLIFE ALARM WITH COOLDOWN
+        # ======================================
+
+        if (
+            high_confidence_animal
+            and current_time - last_alarm_time >= ALARM_COOLDOWN
+        ):
+            play_alarm()
+            last_alarm_time = current_time
+
+        # ======================================
+        # PROFESSIONAL STATUS HEADER
+        # ======================================
+
+        height, width = frame.shape[:2]
+
+        overlay = frame.copy()
+
+        cv2.rectangle(
+            overlay,
+            (0, 0),
+            (width, 65),
+            (18, 24, 32),
+            -1
+        )
+
+        cv2.addWeighted(
+            overlay,
+            0.82,
+            frame,
+            0.18,
+            0,
+            frame
+        )
+
+        cv2.putText(
+            frame,
+            "WILDLIFE GUARD",
+            (22, 29),
+            cv2.FONT_HERSHEY_DUPLEX,
+            0.75,
+            (255, 255, 255),
+            1,
+            cv2.LINE_AA
+        )
+
+        if high_confidence_animal:
+            status = "WILDLIFE DETECTED  |  ALERT"
+            status_color = (70, 80, 255)
+
+        elif human_detected:
+            status = "HUMAN DETECTED"
+            status_color = HUMAN_COLOR
+
+        else:
+            status = "MONITORING  |  SYSTEM ACTIVE"
+            status_color = (100, 220, 140)
+
+        text_size = cv2.getTextSize(
+            status,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.58,
+            2
+        )[0]
+
+        cv2.putText(
+            frame,
+            status,
+            (width - text_size[0] - 22, 38),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.58,
+            status_color,
+            2,
+            cv2.LINE_AA
+        )
+
+        # Footer.
+        cv2.putText(
+            frame,
+            "Q / ESC  -  EXIT",
+            (20, height - 20),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            (225, 225, 225),
+            1,
+            cv2.LINE_AA
+        )
+
+        # Show video.
+        cv2.imshow(
+            "Wildlife Guard | Detection System",
+            frame
+        )
+
+        key = cv2.waitKey(1) & 0xFF
+
+        if key == ord("q") or key == 27:
+            break
+
+finally:
+    camera.release()
+    cv2.destroyAllWindows()
+
+print("Wildlife detection stopped.")

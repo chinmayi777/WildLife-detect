@@ -1,0 +1,17 @@
+#Dataset paths
+train: /content/drive/MyDrive/yolodataset/yolo model training/train
+val: /content/drive/MyDrive/yolodataset/yolo model training/valid
+test: /content/drive/MyDrive/yolodataset/yolo model training/test
+
+#Number of classes
+nc: 6
+
+# Class names
+names:
+  0: Elephant
+  1: Lion
+  2: Leopard
+  3: Tiger
+  4: Bear
+  5: Jaguar
+  
